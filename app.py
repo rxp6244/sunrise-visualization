@@ -1,9 +1,6 @@
 import datetime as dt
 import io
 import tempfile
-import requests
-import re
-from urllib.parse import urljoin
 from sunpy.coordinates import sun
 from pathlib import Path
 
@@ -138,25 +135,6 @@ def make_plot(time, names, radio, opacity, boundaries, limit, freq_range, tolera
 
 
 
-@st.cache_data(ttl=3600)
-def ovro_files(day):
-    base = 'https://ovsa.njit.edu/lwa-data/qlook_spectra/' + day.strftime('%Y%m%d') + '/'
-    response = requests.get(base, timeout=20)
-    if response.status_code == 404:
-        return []
-    response.raise_for_status()
-    names = sorted(set(re.findall(r'\d{8}-\d{6}-lwa_beam\.png', response.text)))
-    return [(name, urljoin(base, name)) for name in names if name.startswith(day.strftime('%Y%m%d'))]
-
-
-@st.cache_data(ttl=3600, max_entries=12)
-def ovro_image(url):
-    response = requests.get(url, timeout=30)
-    response.raise_for_status()
-    imageio.imread(io.BytesIO(response.content))
-    return response.content
-
-
 st.set_page_config(page_title='SunRISE Visualization', layout='wide')
 st.title('SunRISE Visualization')
 st.caption('Archived solar images with radio localization overlays')
@@ -211,7 +189,7 @@ if view == 'Fit radio sources' and not filtered.empty:
     limit = max(limit, 1.05*(filtered['x pos'].abs()+filtered['Radius arcsec']).max(), 1.05*(filtered['y pos'].abs()+filtered['Radius arcsec']).max())
 if view == 'Manual':
     limit = st.sidebar.number_input('Half-width (solar radii)', 0.5, 100., 30.)*rsun
-solar_tab, ovro_tab, data_tab = st.tabs(['Solar mapping', 'OVRO spectrogram', 'Radio data and analysis'])
+solar_tab, data_tab = st.tabs(['Solar mapping', 'Radio data and analysis'])
 
 with solar_tab:
     if st.button('Generate', type='primary'):
@@ -261,35 +239,6 @@ with solar_tab:
         metadata = pd.DataFrame(records)
         st.dataframe(metadata)
         st.download_button('Download observation metadata', metadata.to_csv(index=False), 'observations.csv', 'text/csv')
-
-with ovro_tab:
-    st.subheader('OVRO-LWA beamformer spectrograms')
-    day = date
-    st.write(f'Observation date: {day}')
-    st.caption('Daily archive quicklooks. Check the time axes for overlap with your solar observation.')
-    st.link_button('OVRO-LWA data portal (FITS and other products)', 'https://www.ovsa.njit.edu/lwadata-query')
-    if st.button('Find spectrograms'):
-        st.session_state.pop('ovro', None)
-        try:
-            st.session_state['ovro'] = (day, ovro_files(day))
-        except Exception as error:
-            st.error(f'Archive request failed: {error}')
-    if 'ovro' in st.session_state and st.session_state['ovro'][0] == day:
-        files = dict(st.session_state['ovro'][1])
-        if files:
-            name = st.selectbox('Available spectrograms', list(files))
-            try:
-                picture = ovro_image(files[name])
-                st.image(picture, caption=name)
-                st.download_button('Download spectrogram PNG', picture, name, 'image/png')
-            except Exception as error:
-                st.error(str(error))
-        else:
-            st.info('No quicklook files found for this date. Try the data portal or upload a spectrogram.')
-    upload = st.file_uploader('Optional OVRO spectrogram PNG', type=['png', 'jpg', 'jpeg'])
-    if upload is not None:
-        st.image(upload, caption='User-supplied spectrogram; verify date and time.')
-        st.download_button('Download uploaded spectrogram', upload.getvalue(), upload.name)
 
 with data_tab:
     st.subheader('Radio frequency vs. projected heliocentric distance')
