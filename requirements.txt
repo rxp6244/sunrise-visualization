@@ -1,0 +1,13 @@
+streamlit
+numpy
+pandas
+matplotlib
+astropy
+sunpy[map]
+hvpy
+reproject
+imageio
+imageio-ffmpeg
+
+glymur
+requests
