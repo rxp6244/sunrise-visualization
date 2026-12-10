@@ -136,6 +136,19 @@ def make_plot(time, names, radio, opacity, boundaries, limit, freq_range, tolera
 
 
 st.set_page_config(page_title='SunRISE Visualization', layout='wide')
+st.markdown("""
+<style>
+[data-testid="stToolbar"] {
+    display: none;
+}
+#MainMenu {
+    visibility: hidden;
+}
+footer {
+    visibility: hidden;
+}
+</style>
+""", unsafe_allow_html=True)
 st.title('SunRISE Visualization')
 st.caption('Archived solar images with radio localization overlays')
 st.caption('Assumes radio x/y are Earth-view helioprojective arcseconds and radius is an angular radius.')
