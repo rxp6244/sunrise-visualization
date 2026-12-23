@@ -8,6 +8,5 @@ hvpy
 reproject
 imageio
 imageio-ffmpeg
-
 glymur
 requests
