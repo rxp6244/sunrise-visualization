@@ -8,6 +8,9 @@ import hvpy
 from hvpy.datasource import DataSource
 import imageio.v2 as imageio
 import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
+import requests
+from astropy.io import fits
 from matplotlib.colors import LogNorm
 from matplotlib.patches import Circle
 import numpy as np
@@ -135,6 +138,147 @@ def make_plot(time, names, radio, opacity, boundaries, limit, freq_range, tolera
 
 
 
+OVRO_ARCHIVE = 'https://ovro-lwa-solar.s3.us-west-2.amazonaws.com/spec_fits'
+
+
+@st.cache_data(show_spinner=False, max_entries=6, ttl=3600)
+def load_ovro_day(day, start, end):
+    url = f'{OVRO_ARCHIVE}/{day.year}/{day:%Y%m%d}.fits'
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / 'spectrum.fits'
+        with requests.get(url, stream=True, timeout=(15, 90)) as response:
+            if response.status_code == 404:
+                return None, None
+            response.raise_for_status()
+            with path.open('wb') as f:
+                for chunk in response.iter_content(chunk_size=1024*1024):
+                    f.write(chunk)
+        with fits.open(path, memmap=True) as h:
+            table = h['SFREQ']
+            name = next((n for n in table.columns.names
+                         if n.lower() in ('fghz', 'sfreq', 'freq', 'frequency')), None)
+            if name is None and len(table.columns.names) == 1:
+                name = table.columns.names[0]
+            if name is None:
+                raise ValueError('Frequency column not recognized.')
+            unit = u.Unit(table.columns[name].unit or 'GHz')
+            frequencies = (np.ravel(table.data[name]).astype(float)*unit).to_value(u.MHz)
+            mjd = np.ravel(h['UT'].data['mjd']).astype(float)
+            milliseconds = np.ravel(h['UT'].data['time']).astype(float)
+            times = (pd.to_datetime(mjd, unit='D', origin='1858-11-17')
+                     + pd.to_timedelta(milliseconds, unit='ms')).to_numpy(dtype='datetime64[ns]')
+            indices = np.flatnonzero((times >= np.datetime64(start)) &
+                                     (times <= np.datetime64(end)))
+            if len(indices) == 0:
+                return None, url
+            step = max(1, int(np.ceil(len(indices)/1200)))
+            i = slice(indices[0], indices[-1]+1, step)
+            shape = h[0].shape
+            if shape[-2:] == (len(frequencies), len(times)):
+                flux = h[0].section[(0,)*(len(shape)-2) + (slice(None), i)]
+            elif shape[-2:] == (len(times), len(frequencies)):
+                flux = h[0].section[(0,)*(len(shape)-2) + (i, slice(None))].T
+            else:
+                raise ValueError('Spectrum dimensions do not match the time and frequency tables.')
+            flux = np.array(flux, dtype=np.float32)
+            selected_times = times[i]
+            valid = (selected_times >= np.datetime64(start)) & (selected_times <= np.datetime64(end))
+            order = np.argsort(frequencies)
+            return (day.isoformat(), selected_times[valid], frequencies[order],
+                    flux[order][:, valid]), url
+
+
+def load_ovro(start, end):
+    data, links, notes = [], {}, []
+    day = start.date()
+    while day <= end.date():
+        try:
+            spectrum, url = load_ovro_day(day, start, end)
+            if url:
+                links[day.isoformat()] = url
+            if spectrum is not None:
+                data.append(spectrum)
+            else:
+                notes.append(f'{day}: no archived observations in the selected UTC interval.')
+        except Exception as error:
+            notes.append(f'{day}: OVRO retrieval failed: {error}')
+        day += dt.timedelta(days=1)
+    return data, links, notes
+
+
+def spectrum_limits(data):
+    values = []
+    for _, _, _, flux in data:
+        sample = flux[::4, ::4]
+        values.extend(sample[np.isfinite(sample) & (sample > 0)])
+    if not values:
+        return 1., 10.
+    low, high = np.percentile(values, [5, 99])
+    return float(low), max(float(high), float(low)*1.00001)
+
+
+def make_spectrum(data, start, end, when, limits):
+    fig, ax = plt.subplots(figsize=(9, 8), facecolor='white')
+    norm = LogNorm(*limits)
+    for _, times, frequencies, flux in data:
+        x = mdates.date2num(times)
+        if len(x) < 2:
+            continue
+        gaps = np.where(np.diff(x) > max(np.median(np.diff(x))*5, 60/86400))[0]+1
+        for group in np.split(np.arange(len(x)), gaps):
+            if len(group) < 2:
+                continue
+            ax.pcolormesh(x[group], frequencies, np.ma.masked_less_equal(flux[:, group], 0),
+                          cmap='viridis', shading='nearest', norm=norm, rasterized=True)
+    ax.axvline(mdates.date2num(when), color='red', linestyle='--', linewidth=1.5,
+               label='Solar overlay time')
+    ax.set_xlim(mdates.date2num(start), mdates.date2num(end))
+    if data:
+        ax.set_ylim(min(f.min() for _, _, f, _ in data), max(f.max() for _, _, f, _ in data))
+    else:
+        ax.set_ylim(13.4, 86.9)
+        ax.text(.5, .5, 'No OVRO observations in this interval',
+                transform=ax.transAxes, ha='center')
+    ax.xaxis.set_major_formatter(mdates.DateFormatter('%m-%d %H:%M', tz=dt.timezone.utc))
+    ax.set_xlabel('Time (UTC)')
+    ax.set_ylabel('Frequency (MHz)')
+    ax.set_title('OVRO-LWA dynamic spectrum\n'+when.strftime('%Y-%m-%d %H:%M UTC'))
+    ax.legend(loc='upper right')
+    fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap='viridis'), ax=ax,
+                 label='Stokes I flux density (Jy)')
+    fig.autofmt_xdate()
+    fig.tight_layout()
+    buffer = io.BytesIO()
+    fig.savefig(buffer, format='png', dpi=120, facecolor='white')
+    plt.close(fig)
+    return buffer.getvalue()
+
+
+def spectrum_data(data):
+    arrays = {}
+    for day, times, frequencies, flux in data:
+        key = day.replace('-', '')
+        arrays[f'time_utc_{key}'] = times.astype(str)
+        arrays[f'frequency_mhz_{key}'] = frequencies
+        arrays[f'stokes_i_jy_{key}'] = flux
+    buffer = io.BytesIO()
+    np.savez_compressed(buffer, **arrays)
+    return buffer.getvalue()
+
+
+def make_movie(images, fps, spectra=None):
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / 'movie.mp4'
+        with imageio.get_writer(str(path), fps=fps, codec='libx264') as writer:
+            for i, png in enumerate(images):
+                frame = imageio.imread(io.BytesIO(png))[:, :, :3]
+                if spectra is not None:
+                    other = imageio.imread(io.BytesIO(spectra[i]))[:, :, :3]
+                    frame = np.concatenate([frame, other], axis=1)
+                writer.append_data(frame)
+        return path.read_bytes()
+
+
 st.set_page_config(page_title='SunRISE Visualization', layout='wide')
 st.markdown("""
 <style>
@@ -154,10 +298,14 @@ st.caption('Archived solar images with radio localization overlays')
 st.caption('Assumes radio x/y are Earth-view helioprojective arcseconds and radius is an angular radius.')
 
 file = st.sidebar.file_uploader('Radio localization CSV', type='csv')
-use_example = st.sidebar.checkbox('Use example radio data', False)
+use_example = st.sidebar.checkbox('Use radii data', True)
 if file is None and use_example:
-    file = io.BytesIO((Path(__file__).parent / 'example_localizations.csv').read_bytes())
-    file.name = 'example_localizations.csv'
+    path = Path(__file__).parent / 'radii-2.csv'
+    if path.exists():
+        file = io.BytesIO(path.read_bytes())
+        file.name = 'radii-2.csv'
+    else:
+        st.sidebar.warning('radii-2.csv was not found. Upload your radio data.')
 columns = ['frequency MHz', 'Radius arcsec', 'x pos', 'y pos']
 radio = pd.DataFrame(columns=columns, dtype=float)
 if file is not None:
@@ -182,6 +330,10 @@ if mode == 'Movie':
 frames = int((end-start).total_seconds() // (60*cadence)) + 1
 if mode == 'Movie':
     st.sidebar.write(f'{max(0, frames)} requested frames')
+show_ovro = st.sidebar.checkbox('Show OVRO-LWA spectrogram', True)
+spec_window = st.sidebar.number_input('Spectrogram minutes on each side', 1, 120, 15) if show_ovro and mode == 'Image' else 15
+if show_ovro:
+    st.sidebar.caption('OVRO daily files can be large. Archive retrieval may take time.')
 selected = st.sidebar.multiselect('Solar images', list(SOURCES), default=['LASCO C3', 'LASCO C2', 'AIA 171'])
 names = [name for name in SOURCES if name in selected]
 show_radio = st.sidebar.checkbox('Show radio localizations', True)
@@ -214,7 +366,14 @@ with solar_tab:
         else:
             try:
                 progress = st.progress(0.)
-                records, images = [], []
+                records, images, spectra = [], [], []
+                ovro_data, links, notes = [], {}, []
+                spec_start = start if mode == 'Movie' else start-dt.timedelta(minutes=spec_window)
+                spec_end = end if mode == 'Movie' else start+dt.timedelta(minutes=spec_window)
+                if show_ovro:
+                    with st.spinner('Retrieving OVRO-LWA measurements for the selected UTC interval...'):
+                        ovro_data, links, notes = load_ovro(spec_start, spec_end)
+                    limits = spectrum_limits(ovro_data)
                 for i in range(frames):
                     when = start + dt.timedelta(minutes=i*cadence)
                     rows = filtered
@@ -223,35 +382,69 @@ with solar_tab:
                         rows = rows[delta <= pd.Timedelta(minutes=window)]
                     png, dates, count = make_plot(when, names, rows, opacity, boundaries, limit, freq, tolerance, show_radio)
                     images.append(png)
+                    if show_ovro:
+                        spectra.append(make_spectrum(ovro_data, spec_start, spec_end, when, limits))
                     records.append({'Requested UTC': when.isoformat(), **dates, 'Sources plotted': count})
                     progress.progress((i+1)/frames)
                 result = images[0]
+                ovro_movie, combined = None, None
                 if mode == 'Movie':
-                    with tempfile.TemporaryDirectory() as folder:
-                        path = Path(folder)/'movie.mp4'
-                        with imageio.get_writer(str(path), fps=fps, codec='libx264') as writer:
-                            for png in images:
-                                writer.append_data(imageio.imread(io.BytesIO(png))[:, :, :3])
-                        result = path.read_bytes()
-                st.session_state['result'] = (mode, result, records, images)
+                    result = make_movie(images, fps)
+                    if ovro_data:
+                        ovro_movie = make_movie(spectra, fps)
+                        combined = make_movie(images, fps, spectra)
+                st.session_state['result'] = {
+                    'mode': mode, 'result': result, 'records': records,
+                    'images': images, 'spectra': spectra, 'ovro_movie': ovro_movie,
+                    'combined': combined, 'links': links, 'notes': notes,
+                    'ovro_file': spectrum_data(ovro_data) if ovro_data else None,
+                    'static': window is None,
+                }
             except Exception as error:
                 st.error(f'Generation failed: {error}')
     if 'result' in st.session_state:
-        kind, result, records, images = st.session_state['result']
+        saved = st.session_state['result']
+        kind = saved['mode']
+        result = saved['result']
+        images = saved['images']
+        spectra = saved['spectra']
         st.caption('Last generated result — click Generate after changing settings.')
-        if kind == 'Movie' and window is None:
+        if kind == 'Movie' and saved['static']:
             st.caption('Radio positions are static when the input has no timestamps.')
+        for note in saved['notes']:
+            st.warning(note)
+        frame = 1
         if kind == 'Movie':
-            st.video(result)
-            st.download_button('Download MP4', result, 'sunrise.mp4', 'video/mp4')
+            if saved['combined']:
+                st.video(saved['combined'])
+                st.download_button('Download synchronized movie MP4', saved['combined'], 'sunrise_ovro.mp4', 'video/mp4')
+            else:
+                st.video(result)
+            st.download_button('Download solar movie MP4', result, 'sunrise.mp4', 'video/mp4')
+            if saved['ovro_movie']:
+                st.download_button('Download spectrogram movie MP4', saved['ovro_movie'], 'ovro_movie.mp4', 'video/mp4')
             frame = st.slider('Preview frame', 1, len(images), 1)
-            st.image(images[frame-1])
+        if spectra:
+            solar_col, spec_col = st.columns(2)
+            with solar_col:
+                st.image(images[frame-1])
+            with spec_col:
+                st.image(spectra[frame-1])
+            st.caption('The red marker shows the requested UTC time of the solar frame. The spectrum uses up to 1,200 sampled time points per day.')
+            if saved['ovro_file']:
+                st.download_button('Download spectrogram PNG', spectra[frame-1], 'ovro_spectrum.png', 'image/png')
+                st.download_button('Download plotted OVRO measurements (NPZ)', saved['ovro_file'], 'ovro_data.npz', 'application/octet-stream')
+            for day, url in saved['links'].items():
+                st.link_button(f'Download original OVRO FITS — {day}', url)
+            st.caption('OVRO-LWA data: NJIT / OVSA. Cite the dataset and follow the OVSA data policy.')
+            st.markdown('[OVRO-LWA data portal and policy](https://ovsa.njit.edu/lwa/) · [AWS open data](https://registry.opendata.aws/ovrolwasolar/)')
         else:
-            st.image(result)
-            st.download_button('Download PNG', result, 'sunrise.png', 'image/png')
-        metadata = pd.DataFrame(records)
+            st.image(images[frame-1])
+        st.download_button('Download solar frame PNG', images[frame-1], 'sunrise.png', 'image/png')
+        metadata = pd.DataFrame(saved['records'])
         st.dataframe(metadata)
         st.download_button('Download observation metadata', metadata.to_csv(index=False), 'observations.csv', 'text/csv')
+
 
 with data_tab:
     st.subheader('Radio frequency vs. projected heliocentric distance')
