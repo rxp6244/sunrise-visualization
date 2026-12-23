@@ -3,10 +3,14 @@ numpy
 pandas
 matplotlib
 astropy
-sunpy[map]
+sunpy[map,net]
 hvpy
 reproject
 imageio
 imageio-ffmpeg
 glymur
 requests
+sunkit-magex
+streamlit-image-coordinates
+Pillow
+lxml
