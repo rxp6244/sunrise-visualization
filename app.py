@@ -1,5 +1,8 @@
 import datetime as dt
 import io
+import os
+from PIL import Image
+from streamlit_image_coordinates import streamlit_image_coordinates
 import tempfile
 from sunpy.coordinates import sun
 from pathlib import Path
@@ -28,6 +31,7 @@ SOURCES = {
     'AIA 171': (DataSource.AIA_171.value, 'Blues_r', 1.0),
     'AIA 193': (DataSource.AIA_193.value, 'gray', 1.0),
     'AIA 304': (DataSource.AIA_304.value, 'gray', 1.0),
+    'HMI Magnetogram': (19, 'gray', 1.0),
 }
 
 @st.cache_data(show_spinner=False, max_entries=64)
@@ -60,7 +64,7 @@ def load_radio(file):
     return radio.loc[good].copy(), int((~good).sum())
 
 
-def make_plot(time, names, radio, opacity, boundaries, limit, freq_range, tolerance, show_radio):
+def make_plot(time, names, radio, opacity, boundaries, limit, freq_range, tolerance, show_radio, fieldlines=None):
     maps = {name: load_map(name, time) for name in names}
     reference = maps[names[0]]
     requested = pd.Timestamp(time, tz='UTC')
@@ -98,6 +102,7 @@ def make_plot(time, names, radio, opacity, boundaries, limit, freq_range, tolera
                           radio['y pos'].to_numpy()*u.arcsec, frame=reference.coordinate_frame)
         px, py = reference.world_to_pixel(coords)
         count = 0
+        plotted = []
         for i, (_, row) in enumerate(radio.iterrows()):
             if (np.isfinite(px.value[i]) and np.isfinite(py.value[i])
                     and abs(row['x pos']) <= limit + row['Radius arcsec']
@@ -106,6 +111,20 @@ def make_plot(time, names, radio, opacity, boundaries, limit, freq_range, tolera
                                     fill=False, edgecolor=cmap(norm(row['frequency MHz'])),
                                     linewidth=0.8, alpha=opacity))
                 count += 1
+                point = {'CSV row': int(row.name)+2, 'frequency MHz': float(row['frequency MHz']),
+                         'x pos': float(row['x pos']), 'y pos': float(row['y pos']),
+                         'Radius arcsec': float(row['Radius arcsec']),
+                         'Projected distance Rsun': float(np.hypot(row['x pos'], row['y pos'])/rsun)}
+                if 'time_utc' in row:
+                    point['time_utc'] = str(row['time_utc'])
+                plotted.append((point, px.value[i], py.value[i], row['Radius arcsec']/scale))
+        if fieldlines:
+            for coords, is_open in fieldlines:
+                hp = coords.transform_to(reference.coordinate_frame)
+                visible = hp.frame.is_visible()
+                xx, yy = reference.world_to_pixel(hp)
+                ax.plot(np.where(visible, xx.value, np.nan), np.where(visible, yy.value, np.nan),
+                        color='cyan' if is_open else 'orange', linewidth=.7, alpha=.85)
         if boundaries and limit >= 15*rsun:
             theta = np.linspace(0, 2*np.pi, 500)
             for radius, color in [(15, 'teal'), (23, 'green')]:
@@ -130,9 +149,19 @@ def make_plot(time, names, radio, opacity, boundaries, limit, freq_range, tolera
         if show_radio:
             bar = fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=cmap), ax=ax, pad=.06)
             bar.set_label('Radio frequency (MHz)', color='black'); bar.ax.tick_params(colors='black')
+        fig.canvas.draw()
+        width, height = fig.bbox.width, fig.bbox.height
+        points = []
+        for point, cx, cy, radius in plotted:
+            x0, y0 = ax.transData.transform((cx, cy))
+            x1, _ = ax.transData.transform((cx+radius, cy))
+            point.update(cx=float(x0/width), cy=float(1-y0/height), rx=float(abs(x1-x0)/width))
+            points.append(point)
+        box = ax.get_window_extent()
+        bounds = (box.x0/width, 1-box.y1/height, box.x1/width, 1-box.y0/height)
         buffer = io.BytesIO()
         fig.savefig(buffer, format='png', dpi=120, facecolor='white')
-        return buffer.getvalue(), dates, count
+        return buffer.getvalue(), dates, count, points, bounds
     finally:
         plt.close(fig)
 
@@ -279,6 +308,214 @@ def make_movie(images, fps, spectra=None):
         return path.read_bytes()
 
 
+EVENT_COLUMNS = ['Catalog', 'Event', 'Start UTC', 'End UTC', 'Window', 'Details']
+
+
+def event_row(catalog, name, start, end=None, details=''):
+    start = pd.to_datetime(start, utc=True, errors='coerce')
+    if pd.isna(start):
+        return None
+    end = pd.to_datetime(end, utc=True, errors='coerce')
+    if pd.isna(end) or end <= start:
+        end = start + pd.Timedelta(hours=2)
+        window = 'Suggested: 2 hours after event time'
+    else:
+        window = 'Catalog start and end'
+    return dict(zip(EVENT_COLUMNS, [catalog, name, start, end, window, details]))
+
+
+@st.cache_data(ttl=3600, show_spinner=False, max_entries=20)
+def search_events(catalog, first, last, event_type):
+    from sunpy.net import Fido, attrs as a
+    rows = []
+    begin = dt.datetime.combine(first, dt.time())
+    finish = dt.datetime.combine(last + dt.timedelta(days=1), dt.time())
+    if catalog in ('HEK', 'GOES flare catalog'):
+        code = 'FL' if catalog == 'GOES flare catalog' else event_type
+        query = [a.Time(begin, finish), a.hek.EventType(code)]
+        if catalog == 'GOES flare catalog':
+            query.append(a.hek.OBS.Observatory == 'GOES')
+        result = Fido.search(*query)
+        if len(result):
+            for row in result['hek']:
+                columns = row.colnames
+                def value(key):
+                    return row[key] if key in columns and not np.ma.is_masked(row[key]) else None
+                start = value('event_starttime')
+                end = value('event_endtime')
+                start = getattr(start, 'isot', start)
+                end = getattr(end, 'isot', end)
+                cls = value('fl_goescls')
+                region = value('ar_noaanum')
+                name = f'Flare {cls or ""}' if code == 'FL' else 'Active region'
+                details = f'NOAA region: {region}' if region else ''
+                rows.append(event_row(catalog, name.strip(), start, end, details))
+    elif catalog == 'DONKI':
+        endpoint = 'FLR' if event_type == 'FL' else 'CME'
+        key = os.environ.get('NASA_API_KEY', 'DEMO_KEY')
+        try:
+            response = requests.get(f'https://api.nasa.gov/DONKI/{endpoint}',
+                                    params={'startDate': str(first), 'endDate': str(last),
+                                            'api_key': key}, timeout=45)
+        except requests.RequestException:
+            raise ValueError('Unable to reach the DONKI service.') from None
+        if not response.ok:
+            raise ValueError(f'DONKI returned HTTP {response.status_code}.')
+        for row in response.json():
+            if endpoint == 'FLR':
+                rows.append(event_row(catalog, f'Flare {row.get("classType", "")}',
+                                      row.get('beginTime'), row.get('endTime'),
+                                      f'NOAA region: {row.get("activeRegionNum", "")}'))
+            else:
+                analyses = row.get('cmeAnalyses') or []
+                best = next((x for x in analyses if x.get('isMostAccurate')), {})
+                details = f'Speed: {best.get("speed", "unknown")} km/s; Half-angle: {best.get("halfAngle", "unknown")}°'
+                rows.append(event_row(catalog, 'CME', row.get('startTime'), None, details))
+    elif catalog == 'CDAW CME catalog':
+        for month in pd.period_range(first, last, freq='M'):
+            stamp = month.strftime('%Y_%m')
+            url = f'https://cdaw.gsfc.nasa.gov/CME_list/UNIVERSAL_ver2/{stamp}/univ{stamp}.html'
+            response = requests.get(url, timeout=45)
+            response.raise_for_status()
+            for table in pd.read_html(io.StringIO(response.text)):
+                if table.shape[1] < 5:
+                    continue
+                for values in table.itertuples(index=False, name=None):
+                    start = pd.to_datetime(f'{values[0]} {values[1]}',
+                                           format='%Y/%m/%d %H:%M:%S', utc=True, errors='coerce')
+                    if pd.isna(start):
+                        continue
+                    if first <= start.date() <= last:
+                        details = f'Position angle: {values[2]}; Width: {values[3]}°; Linear speed: {values[4]} km/s'
+                        rows.append(event_row(catalog, 'CME first C2 appearance', start, None, details))
+    events = pd.DataFrame([row for row in rows if row is not None], columns=EVENT_COLUMNS)
+    if not events.empty:
+        events = events.drop_duplicates().sort_values('Start UTC').reset_index(drop=True)
+    return events
+
+
+def use_event(row):
+    start = pd.Timestamp(row['Start UTC']).tz_convert('UTC').to_pydatetime()
+    end = pd.Timestamp(row['End UTC']).tz_convert('UTC').to_pydatetime()
+    start = start.replace(second=0, microsecond=0)
+    if end.second or end.microsecond:
+        end = end.replace(second=0, microsecond=0) + dt.timedelta(minutes=1)
+    end = max(end, start + dt.timedelta(minutes=1))
+    if end-start > dt.timedelta(hours=118):
+        end = start + dt.timedelta(hours=2)
+        st.session_state['event_note'] = 'The catalog event is longer than the movie limit. A two-hour window was selected.'
+    else:
+        st.session_state['event_note'] = 'Observation times were filled to the nearest enclosing minute. Adjust the window before generating.'
+    st.session_state['obs_date'] = start.date()
+    st.session_state['obs_time'] = start.time()
+    st.session_state['obs_end_date'] = end.date()
+    st.session_state['obs_end_time'] = end.time()
+    st.session_state['output_mode'] = 'Movie'
+    minutes = (end-start).total_seconds()/60
+    st.session_state['movie_cadence'] = min(120, max(1, int(np.ceil(minutes/59))))
+    st.session_state.pop('result', None)
+
+
+def event_search():
+    with st.sidebar.expander('Search solar events'):
+        catalog = st.selectbox('Catalog', ['HEK', 'GOES flare catalog', 'CDAW CME catalog', 'DONKI'])
+        first = st.date_input('Search from', dt.date(2024, 1, 29))
+        last = st.date_input('Search through', first)
+        if catalog == 'HEK':
+            event_type = {'Flares': 'FL', 'Active regions': 'AR'}[st.radio('Event type', ['Flares', 'Active regions'])]
+        elif catalog == 'DONKI':
+            event_type = {'Flares': 'FL', 'CMEs': 'CME'}[st.radio('Event type', ['Flares', 'CMEs'])]
+        else:
+            event_type = 'FL' if catalog == 'GOES flare catalog' else 'CME'
+        if st.button('Search catalog'):
+            st.session_state.pop('events', None)
+            if last < first or (last-first).days > 30:
+                st.warning('Select a valid search range of 31 days or less.')
+            else:
+                try:
+                    with st.spinner('Searching catalog...'):
+                        st.session_state['events'] = search_events(catalog, first, last, event_type)
+                except Exception as error:
+                    st.error(f'Catalog search failed: {error}')
+        events = st.session_state.get('events')
+        if events is not None:
+            if events.empty:
+                st.info('No matching events.')
+            else:
+                labels = [f"{row['Catalog']} | {row['Start UTC']:%m-%d %H:%M} | {row['Event']}"
+                          for _, row in events.iterrows()]
+                index = st.selectbox('Choose event', list(range(len(labels))), format_func=lambda i: labels[i])
+                row = events.iloc[index]
+                st.caption(f"{row['Window']}. {row['Details']}")
+                st.button('Use event time', on_click=use_event, args=(row.to_dict(),))
+                st.download_button('Download event results CSV', events.to_csv(index=False), 'solar_events.csv', 'text/csv')
+                if 'event_note' in st.session_state:
+                    st.caption(st.session_state['event_note'])
+
+
+@st.cache_data(show_spinner=False, max_entries=3, ttl=86400)
+def magnetic_model(when):
+    from sunpy.net import Fido, attrs as a
+    from sunkit_magex import pfss
+    from sunkit_magex.pfss.tracing import PythonTracer
+    from astropy.time import Time
+    results = Fido.search(a.Time(when-dt.timedelta(hours=6), when+dt.timedelta(hours=6)),
+                          a.Instrument('GONG'))
+    if len(results) == 0 or len(results[0]) == 0:
+        raise ValueError('No GONG synoptic magnetogram within six hours.')
+    times = results[0]['Start Time']
+    index = np.argmin(np.abs((times-Time(when)).to_value(u.s)))
+    with tempfile.TemporaryDirectory() as folder:
+        files = Fido.fetch(results[0, int(index)], path=str(Path(folder)/'{file}'))
+        if not files:
+            raise ValueError('Unable to download GONG magnetogram.')
+        gong = Map(str(files[0]))
+        field = pfss.pfss(pfss.Input(gong, 25, 2.5))
+        lon, lat = np.meshgrid(np.arange(0, 360, 30), np.arange(-60, 61, 30))
+        seeds = SkyCoord(lon.ravel()*u.deg, lat.ravel()*u.deg,
+                         1.02*u.R_sun, frame=field.coordinate_frame)
+        lines = PythonTracer().trace(seeds, field)
+        model = [(line.coords, bool(line.is_open)) for line in lines if len(line.coords) > 1]
+        return model, gong.date.isot
+
+
+def inspect_sources(png, points, bounds, key):
+    if not points:
+        st.image(png)
+        return
+    image = Image.open(io.BytesIO(png))
+    click = streamlit_image_coordinates(image, use_column_width='always', key=key)
+    st.caption('Click inside or near a radio circle. Overlapping sources can be selected below.')
+    if click is None or not click.get('width') or not click.get('height'):
+        return
+    x = click['x']/click['width']
+    y = click['y']/click['height']
+    left, top, right, bottom = bounds
+    if not (left <= x <= right and top <= y <= bottom):
+        st.info('Click inside the solar plotting area.')
+        return
+    matches = []
+    for point in points:
+        dx = (x-point['cx'])*image.width
+        dy = (y-point['cy'])*image.height
+        distance = np.hypot(dx, dy)
+        radius = point['rx']*image.width
+        if distance <= radius+5:
+            matches.append((abs(distance-radius), point))
+    if not matches:
+        st.info('No plotted radio source at this location.')
+        return
+    matches.sort(key=lambda item: item[0])
+    options = [point for _, point in matches]
+    index = st.selectbox('Radio source', range(len(options)),
+                         format_func=lambda i: f"{options[i]['frequency MHz']:.3f} MHz | CSV row {options[i]['CSV row']}",
+                         key=f'{key}_{click.get("unix_time", 0)}')
+    point = options[index]
+    details = {k: v for k, v in point.items() if k not in ('cx', 'cy', 'rx')}
+    st.dataframe(pd.DataFrame([details]), hide_index=True)
+    st.caption('Radius is the supplied angular source radius; the CSV does not specify an uncertainty model.')
+
+
 st.set_page_config(page_title='SunRISE Visualization', layout='wide')
 st.markdown("""
 <style>
@@ -315,17 +552,18 @@ if file is not None:
     except Exception as error:
         st.sidebar.error(str(error))
 
-mode = st.sidebar.radio('Output', ['Image', 'Movie'])
-date = st.sidebar.date_input('Start date (UTC)', dt.date(2024, 1, 29))
-time = st.sidebar.time_input('Start time (UTC)', dt.time(5, 0))
+event_search()
+mode = st.sidebar.radio('Output', ['Image', 'Movie'], key='output_mode')
+date = st.sidebar.date_input('Start date (UTC)', dt.date(2024, 1, 29), key='obs_date')
+time = st.sidebar.time_input('Start time (UTC)', dt.time(5, 0), step=60, key='obs_time')
 start = dt.datetime.combine(date, time)
 end = start
 cadence, fps = 5, 4
 if mode == 'Movie':
-    end_date = st.sidebar.date_input('End date (UTC)', date)
-    end_time = st.sidebar.time_input('End time (UTC)', dt.time(6, 0))
+    end_date = st.sidebar.date_input('End date (UTC)', date, key='obs_end_date')
+    end_time = st.sidebar.time_input('End time (UTC)', dt.time(6, 0), step=60, key='obs_end_time')
     end = dt.datetime.combine(end_date, end_time)
-    cadence = st.sidebar.number_input('Minutes between frames', 1, 120, 5)
+    cadence = st.sidebar.number_input('Minutes between frames', 1, 120, 5, key='movie_cadence')
     fps = st.sidebar.number_input('Frames per second', 1, 20, 4)
 frames = int((end-start).total_seconds() // (60*cadence)) + 1
 if mode == 'Movie':
@@ -334,8 +572,12 @@ show_ovro = st.sidebar.checkbox('Show OVRO-LWA spectrogram', True)
 spec_window = st.sidebar.number_input('Spectrogram minutes on each side', 1, 120, 15) if show_ovro and mode == 'Image' else 15
 if show_ovro:
     st.sidebar.caption('OVRO daily files can be large. Archive retrieval may take time.')
-selected = st.sidebar.multiselect('Solar images', list(SOURCES), default=['LASCO C3', 'LASCO C2', 'AIA 171'])
+selected = st.sidebar.multiselect('Solar images', [name for name in SOURCES if name != 'HMI Magnetogram'], default=['LASCO C3', 'LASCO C2', 'AIA 171'])
 names = [name for name in SOURCES if name in selected]
+show_hmi = st.sidebar.checkbox('Show HMI magnetogram', False)
+show_pfss = st.sidebar.checkbox('Show modeled coronal magnetic fields', False)
+if show_hmi or show_pfss:
+    st.sidebar.caption('Magnetic context uses the selected start time.')
 show_radio = st.sidebar.checkbox('Show radio localizations', True)
 freq = (1., 100.)
 if not radio.empty:
@@ -367,6 +609,44 @@ with solar_tab:
             try:
                 progress = st.progress(0.)
                 records, images, spectra = [], [], []
+                source_points, source_bounds = [], []
+                hmi_png, pfss_png, magnet_notes = None, None, []
+                hmi_date, gong_date = None, None
+                hmi_jp2, pfss_csv, pfss_aia_date = None, None, None
+                magnetic_rows = filtered
+                if window is not None:
+                    delta = (filtered['time_utc']-pd.Timestamp(start, tz='UTC')).abs()
+                    magnetic_rows = filtered[delta <= pd.Timedelta(minutes=window)]
+                if show_hmi:
+                    try:
+                        with st.spinner('Retrieving HMI magnetogram...'):
+                            hmi_png, hmi_dates, _, _, _ = make_plot(start, ['HMI Magnetogram'], magnetic_rows,
+                                opacity, False, 1.35*rsun, freq, tolerance, show_radio)
+                            hmi_date = hmi_dates['HMI Magnetogram']
+                            hmi_jp2 = download_image('HMI Magnetogram', start)
+                    except Exception as error:
+                        magnet_notes.append(f'HMI: {error}')
+                if show_pfss:
+                    try:
+                        with st.spinner('Retrieving GONG data and calculating PFSS field lines...'):
+                            fieldlines, gong_date = magnetic_model(start)
+                            pfss_png, pfss_dates, _, _, _ = make_plot(start, ['AIA 193'], magnetic_rows,
+                                opacity, False, 2.6*rsun, freq, tolerance, show_radio, fieldlines)
+                            pfss_aia_date = pfss_dates['AIA 193']
+                            model_rows = []
+                            for number, (coords, is_open) in enumerate(fieldlines):
+                                lon = coords.spherical.lon.to_value(u.deg)
+                                lat = coords.spherical.lat.to_value(u.deg)
+                                radius = coords.spherical.distance.to_value(u.R_sun)
+                                model_rows.append(pd.DataFrame({
+                                    'Field line': number, 'Open': is_open,
+                                    'Carrington longitude deg': lon, 'Carrington latitude deg': lat,
+                                    'Radius Rsun': radius, 'GONG map UTC': gong_date,
+                                }))
+                            if model_rows:
+                                pfss_csv = pd.concat(model_rows).to_csv(index=False)
+                    except Exception as error:
+                        magnet_notes.append(f'PFSS: {error}')
                 ovro_data, links, notes = [], {}, []
                 spec_start = start if mode == 'Movie' else start-dt.timedelta(minutes=spec_window)
                 spec_end = end if mode == 'Movie' else start+dt.timedelta(minutes=spec_window)
@@ -380,8 +660,10 @@ with solar_tab:
                     if window is not None:
                         delta = (rows['time_utc']-pd.Timestamp(when, tz='UTC')).abs()
                         rows = rows[delta <= pd.Timedelta(minutes=window)]
-                    png, dates, count = make_plot(when, names, rows, opacity, boundaries, limit, freq, tolerance, show_radio)
+                    png, dates, count, points, bounds = make_plot(when, names, rows, opacity, boundaries, limit, freq, tolerance, show_radio)
                     images.append(png)
+                    source_points.append(points)
+                    source_bounds.append(bounds)
                     if show_ovro:
                         spectra.append(make_spectrum(ovro_data, spec_start, spec_end, when, limits))
                     records.append({'Requested UTC': when.isoformat(), **dates, 'Sources plotted': count})
@@ -399,9 +681,16 @@ with solar_tab:
                     'combined': combined, 'links': links, 'notes': notes,
                     'ovro_file': spectrum_data(ovro_data) if ovro_data else None,
                     'static': window is None,
+                    'source_points': source_points, 'source_bounds': source_bounds,
+                    'hmi_png': hmi_png, 'pfss_png': pfss_png, 'hmi_date': hmi_date,
+                    'gong_date': gong_date, 'magnet_notes': magnet_notes,
+                    'hmi_jp2': hmi_jp2, 'pfss_csv': pfss_csv, 'pfss_aia_date': pfss_aia_date,
+                    'generation_key': dt.datetime.now(dt.timezone.utc).isoformat(),
                 }
             except Exception as error:
                 st.error(f'Generation failed: {error}')
+    if 'result' in st.session_state and 'source_points' not in st.session_state['result']:
+        st.session_state.pop('result')
     if 'result' in st.session_state:
         saved = st.session_state['result']
         kind = saved['mode']
@@ -427,7 +716,8 @@ with solar_tab:
         if spectra:
             solar_col, spec_col = st.columns(2)
             with solar_col:
-                st.image(images[frame-1])
+                inspect_sources(images[frame-1], saved['source_points'][frame-1],
+                                saved['source_bounds'][frame-1], f"{saved['generation_key']}_{frame}")
             with spec_col:
                 st.image(spectra[frame-1])
             st.caption('The red marker shows the requested UTC time of the solar frame. The spectrum uses up to 1,200 sampled time points per day.')
@@ -439,7 +729,24 @@ with solar_tab:
             st.caption('OVRO-LWA data: NJIT / OVSA. Cite the dataset and follow the OVSA data policy.')
             st.markdown('[OVRO-LWA data portal and policy](https://ovsa.njit.edu/lwa/) · [AWS open data](https://registry.opendata.aws/ovrolwasolar/)')
         else:
-            st.image(images[frame-1])
+            inspect_sources(images[frame-1], saved['source_points'][frame-1],
+                            saved['source_bounds'][frame-1], f"{saved['generation_key']}_{frame}")
+        for note in saved['magnet_notes']:
+            st.warning(note)
+        if saved['hmi_png']:
+            st.subheader('HMI photospheric magnetogram')
+            st.caption(f"Helioviewer observation: {saved['hmi_date']} UTC. Contrast-stretched preview, not calibrated magnetic-field strength.")
+            st.image(saved['hmi_png'])
+            st.download_button('Download HMI preview PNG', saved['hmi_png'], 'hmi.png', 'image/png')
+            if saved['hmi_jp2']:
+                st.download_button('Download Helioviewer HMI JP2', saved['hmi_jp2'], 'hmi.jp2', 'image/jp2')
+        if saved['pfss_png']:
+            st.subheader('Modeled coronal magnetic field — PFSS')
+            st.caption(f"GONG synoptic map: {saved['gong_date']} UTC. AIA 193: {saved['pfss_aia_date']} UTC. Cyan: open; orange: other modeled lines. Source surface: 2.5 solar radii. This is a model, not a direct measurement.")
+            st.image(saved['pfss_png'])
+            st.download_button('Download PFSS preview PNG', saved['pfss_png'], 'pfss.png', 'image/png')
+            if saved['pfss_csv']:
+                st.download_button('Download modeled field-line coordinates CSV', saved['pfss_csv'], 'pfss_field_lines.csv', 'text/csv')
         st.download_button('Download solar frame PNG', images[frame-1], 'sunrise.png', 'image/png')
         metadata = pd.DataFrame(saved['records'])
         st.dataframe(metadata)
